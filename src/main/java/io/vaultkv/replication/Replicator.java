@@ -33,7 +33,13 @@ public final class Replicator implements AutoCloseable {
 
     public Replicator(StorageEngine engine, String leader) {
         this.engine = engine;
-        this.channel = ManagedChannelBuilder.forTarget(leader).usePlaintext().build();
+        this.channel = ManagedChannelBuilder.forTarget(leader)
+                .usePlaintext()
+                // A partition can kill a connection without closing it. We only receive,
+                // so without pings we would wait on it forever
+                .keepAliveTime(10, TimeUnit.SECONDS)
+                .keepAliveTimeout(5, TimeUnit.SECONDS)
+                .build();
         this.thread = Thread.ofVirtual().start(this::run);
     }
 

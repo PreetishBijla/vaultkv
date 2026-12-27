@@ -79,6 +79,12 @@ Nodes listen on ports 9090 to 9092, and Prometheus is at http://localhost:9095.
 .\gradlew.bat jmh        # benchmarks
 ```
 
+To test a network partition against the Docker cluster:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\partition-test.ps1
+```
+
 The crash test checks that every acknowledged write survives a process kill. It does **not** simulate power loss, because the operating system keeps written data after a process dies.
 
 ## Benchmarks

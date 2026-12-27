@@ -50,6 +50,10 @@ public final class VaultServer {
         Server server = NettyServerBuilder
                 .forAddress(new InetSocketAddress(bind, port))
                 .executor(requests)
+                // Accept the followers' pings, and drop followers that stop answering ours
+                .permitKeepAliveTime(5, TimeUnit.SECONDS)
+                .keepAliveTime(10, TimeUnit.SECONDS)
+                .keepAliveTimeout(5, TimeUnit.SECONDS)
                 .addService(ServerInterceptors.intercept(
                         new KeyValueService(engine, leader), metrics.requestTimer()))
                 .addService(replication)

@@ -68,7 +68,7 @@ Short records of the main choices: what was chosen, what else was possible, and 
 
 **Alternatives.** Synchronous replication, or consensus such as Raft.
 
-**Why.** Writes do not depend on follower speed or availability, and the protocol is small.
+**Why.** Writes do not depend on follower speed or availability, and the protocol is small. Both ends send keepalive pings, because a network partition can leave a connection that looks open but delivers nothing.
 
 **Cost.**
 - Losing the leader's disk can lose confirmed writes that no follower received.

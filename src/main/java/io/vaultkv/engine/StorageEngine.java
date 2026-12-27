@@ -5,10 +5,13 @@ import io.vaultkv.wal.Op;
 import io.vaultkv.wal.WalRecord;
 import io.vaultkv.wal.WalSegment;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -30,6 +33,10 @@ public final class StorageEngine implements AutoCloseable {
     // One writer at a time, so index order always matches log order
     private final ReentrantLock writeLock = new ReentrantLock();
 
+    private final ReentrantLock compactionLock = new ReentrantLock();
+
+    // File ids: n > 0 is n.wal; -n is n.base, the compacted form of everything up to n
+    private int baseId;      // 0 or negative, guarded by compactionLock
     private int activeId;    // guarded by writeLock
     private long activeSize; // guarded by writeLock
     private long nextLsn = 1; // guarded by writeLock
@@ -55,30 +62,178 @@ public final class StorageEngine implements AutoCloseable {
     }
 
     private void load() throws IOException {
-        List<Integer> ids;
+        List<String> names;
         try (Stream<Path> files = Files.list(dir)) {
-            ids = files.map(p -> p.getFileName().toString())
-                    .filter(n -> n.matches("\\d+\\.wal"))
-                    .map(n -> Integer.parseInt(n.substring(0, n.length() - 4)))
-                    .sorted()
-                    .toList();
+            names = files.map(p -> p.getFileName().toString()).toList();
         }
-        for (int i = 0; i < ids.size(); i++) { // oldest first, so later records win
-            int id = ids.get(i);
+        int covered = ids(names, ".base").stream().reduce(0, Math::max);
+
+        // Clean up whatever an interrupted compaction left behind
+        for (String name : names) {
+            if (name.endsWith(".tmp")) {
+                Files.delete(dir.resolve(name));
+            }
+        }
+        for (int id : ids(names, ".base")) {
+            if (id < covered) {
+                Files.delete(path(-id));
+            }
+        }
+        List<Integer> wals = new ArrayList<>();
+        for (int id : ids(names, ".wal")) {
+            if (id <= covered) {
+                Files.delete(path(id));
+            } else {
+                wals.add(id);
+            }
+        }
+
+        if (covered > 0) {
+            baseId = -covered;
+            openSegment(baseId).scan((r, offset) -> apply(baseId, offset, r));
+        }
+        for (int i = 0; i < wals.size(); i++) { // oldest first, so later records win
+            int id = wals.get(i);
             WalSegment segment = openSegment(id);
-            if (i < ids.size() - 1) {
+            if (i < wals.size() - 1) {
                 segment.scan((r, offset) -> apply(id, offset, r));
             } else {
                 segment.recover((r, offset) -> apply(id, offset, r));
             }
         }
-        if (ids.isEmpty()) {
-            openSegment(1);
-            activeId = 1;
+        if (wals.isEmpty()) {
+            activeId = covered + 1;
+            openSegment(activeId);
         } else {
-            activeId = ids.getLast();
+            activeId = wals.getLast();
         }
         activeSize = Files.size(path(activeId));
+    }
+
+    private static List<Integer> ids(List<String> names, String suffix) {
+        return names.stream()
+                .filter(n -> n.matches("\\d+\\" + suffix))
+                .map(n -> Integer.parseInt(n.substring(0, n.length() - suffix.length())))
+                .sorted()
+                .toList();
+    }
+
+    /**
+     * Rewrites the old base and all sealed segments into a new base holding only live data.
+     * Reads and writes continue meanwhile. Returns false if there is nothing sealed.
+     */
+    public boolean compact() throws IOException {
+        compactionLock.lock();
+        try {
+            List<Integer> sources = new ArrayList<>();
+            int covered;
+            lifecycle.readLock().lock();
+            try {
+                checkOpen();
+                writeLock.lock();
+                try {
+                    covered = activeId - 1;
+                    if (baseId != 0) {
+                        sources.add(baseId);
+                    }
+                    segments.keySet().stream()
+                            .filter(id -> id > 0 && id <= covered)
+                            .sorted()
+                            .forEach(sources::add);
+                } finally {
+                    writeLock.unlock();
+                }
+                if (sources.isEmpty() || sources.getLast() < 0) {
+                    return false;
+                }
+                writeBase(sources, covered);
+            } finally {
+                lifecycle.readLock().unlock();
+            }
+            retire(sources);
+            return true;
+        } finally {
+            compactionLock.unlock();
+        }
+    }
+
+    private record Move(byte[] key, KeyDir.Location from, KeyDir.Location to) {}
+
+    private void writeBase(List<Integer> sources, int covered) throws IOException {
+        int newId = -covered;
+        Path tmp = dir.resolve(path(newId).getFileName() + ".tmp");
+        Files.deleteIfExists(tmp);
+        List<Move> moves = new ArrayList<>();
+        WalRecord[] last = new WalRecord[1];
+        long[] lastCopied = {-1};
+
+        try (WalSegment out = WalSegment.open(tmp, false)) {
+            for (int source : sources) {
+                segments.get(source).scan((r, offset) -> {
+                    last[0] = r;
+                    KeyDir.Location at = keyDir.get(r.key());
+                    long valueAt = offset + WalRecord.HEADER_SIZE + r.key().length;
+                    // Tombstones are never in the index, so they are dropped here
+                    if (at == null || at.fileId() != source || at.valueOffset() != valueAt) {
+                        return;
+                    }
+                    long newOffset = copy(out, r);
+                    lastCopied[0] = r.lsn();
+                    moves.add(new Move(r.key(), at, new KeyDir.Location(newId,
+                            newOffset + WalRecord.HEADER_SIZE + r.key().length,
+                            at.valueSize(), at.timestamp())));
+                });
+            }
+            // Keep the newest record even if dead, so LSNs never go backwards after a restart
+            if (last[0] != null && last[0].lsn() != lastCopied[0]) {
+                copy(out, last[0]);
+            }
+            out.sync();
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        }
+
+        // Records we skipped were superseded by newer ones: those must be durable first
+        writeLock.lock();
+        try {
+            segments.get(activeId).sync();
+        } finally {
+            writeLock.unlock();
+        }
+
+        Files.move(tmp, path(newId), StandardCopyOption.ATOMIC_MOVE); // the commit point
+        syncDirectory();
+        openSegment(newId);
+        for (Move m : moves) {
+            keyDir.replace(m.key(), m.from(), m.to()); // fails harmlessly if overwritten
+        }
+        baseId = newId;
+    }
+
+    private static long copy(WalSegment out, WalRecord record) {
+        try {
+            return out.append(record);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /** The write lock waits out any reader still using an old location. */
+    private void retire(List<Integer> sources) throws IOException {
+        lifecycle.writeLock().lock();
+        try {
+            if (closed) {
+                return; // close() already closed them; the next open() deletes them
+            }
+            for (int id : sources) {
+                segments.remove(id).close();
+            }
+        } finally {
+            lifecycle.writeLock().unlock();
+        }
+        for (int id : sources) {
+            Files.delete(path(id));
+        }
     }
 
     public void put(byte[] key, byte[] value) throws IOException {
@@ -183,7 +338,7 @@ public final class StorageEngine implements AutoCloseable {
     }
 
     private Path path(int id) {
-        return dir.resolve(String.format("%010d.wal", id));
+        return dir.resolve(String.format("%010d.%s", Math.abs(id), id > 0 ? "wal" : "base"));
     }
 
     private void checkOpen() {

@@ -100,12 +100,30 @@ public final class WalSegment implements AutoCloseable {
         }
     }
 
-    /** Read-only replay of a sealed segment: any bad record is an error, nothing is truncated. */
+    /**
+     * Read-only replay of an immutable file: any bad record is an error, nothing is truncated.
+     * Reads in chunks, so memory use does not grow with the file.
+     */
     public void scan(ObjLongConsumer<WalRecord> visitor) throws IOException {
-        ByteBuffer data = readFully(0, Math.toIntExact(channel.size()));
-        while (data.hasRemaining()) {
-            int offset = data.position();
-            visitor.accept(WalRecord.decode(data), offset);
+        int maxRecord =
+                WalRecord.HEADER_SIZE + WalRecord.MAX_KEY_SIZE + WalRecord.MAX_VALUE_SIZE;
+        ByteBuffer buf = ByteBuffer.allocate(4 * maxRecord).limit(0);
+        long end = channel.size();
+        long readPos = 0;
+        while (readPos < end || buf.hasRemaining()) {
+            if (buf.remaining() < maxRecord && readPos < end) { // refill
+                buf.compact();
+                while (buf.hasRemaining() && readPos < end) {
+                    int n = channel.read(buf, readPos);
+                    if (n < 0) {
+                        throw new CorruptRecordException("unexpected end of file in " + path);
+                    }
+                    readPos += n;
+                }
+                buf.flip();
+            }
+            long offset = readPos - buf.remaining();
+            visitor.accept(WalRecord.decode(buf), offset);
         }
     }
 

@@ -19,6 +19,11 @@ public final class KeyDir {
         map.put(ByteBuffer.wrap(key.clone()), location); // clone: caller may reuse the array
     }
 
+    /** Atomically repoints a key, only if no one has changed it since 'expected' was read. */
+    public boolean replace(byte[] key, Location expected, Location updated) {
+        return map.replace(ByteBuffer.wrap(key), expected, updated);
+    }
+
     public void remove(byte[] key) {
         map.remove(ByteBuffer.wrap(key));
     }

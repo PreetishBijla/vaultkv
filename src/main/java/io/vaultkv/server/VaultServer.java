@@ -37,12 +37,18 @@ public final class VaultServer {
         ReplicationService replication = new ReplicationService(engine);
         Replicator replicator = leader == null ? null : new Replicator(engine, leader);
 
-        // Each node serves http://localhost:(port + 1000)/metrics
-        Metrics metrics = new Metrics(engine, replication, port + 1000);
+        // Loopback unless told otherwise: there is no authentication or TLS
+        String bindSetting = System.getenv("VAULTKV_BIND");
+        InetAddress bind = bindSetting == null
+                ? InetAddress.getLoopbackAddress()
+                : InetAddress.getByName(bindSetting);
 
-        // Loopback only: there is no authentication or TLS
+        // Each node serves http://localhost:(port + 1000)/metrics
+        Metrics metrics = new Metrics(engine, replication,
+                new InetSocketAddress(bind, port + 1000));
+
         Server server = NettyServerBuilder
-                .forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), port))
+                .forAddress(new InetSocketAddress(bind, port))
                 .executor(requests)
                 .addService(ServerInterceptors.intercept(
                         new KeyValueService(engine, leader), metrics.requestTimer()))

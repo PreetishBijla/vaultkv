@@ -13,6 +13,7 @@ import io.vaultkv.proto.KeyValueGrpc;
 import io.vaultkv.proto.PutRequest;
 import io.vaultkv.replication.ReplicationService;
 import io.vaultkv.server.KeyValueService;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -30,7 +31,8 @@ class MetricsTest {
     @Test
     void scrapeShowsRequestsAndEngineState() throws Exception {
         try (StorageEngine engine = StorageEngine.open(dir, 1024 * 1024, false);
-                Metrics metrics = new Metrics(engine, new ReplicationService(engine), 0)) {
+                Metrics metrics = new Metrics(engine, new ReplicationService(engine),
+                        new InetSocketAddress("localhost", 0))) {
             Server server = ServerBuilder.forPort(0)
                     .addService(ServerInterceptors.intercept(
                             new KeyValueService(engine), metrics.requestTimer()))

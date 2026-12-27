@@ -14,7 +14,6 @@ import io.micrometer.prometheusmetrics.PrometheusMeterRegistry;
 import io.vaultkv.engine.StorageEngine;
 import io.vaultkv.replication.ReplicationService;
 import java.io.IOException;
-import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 
@@ -25,8 +24,8 @@ public final class Metrics implements AutoCloseable {
             new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
     private final HttpServer http;
 
-    public Metrics(StorageEngine engine, ReplicationService replication, int port)
-            throws IOException {
+    public Metrics(StorageEngine engine, ReplicationService replication,
+            InetSocketAddress address) throws IOException {
         Gauge.builder("vaultkv.keys", engine, StorageEngine::keyCount)
                 .description("Live keys")
                 .register(registry);
@@ -38,9 +37,7 @@ public final class Metrics implements AutoCloseable {
                 .description("Followers streaming from this node")
                 .register(registry);
 
-        // Loopback only, like the gRPC port
-        http = HttpServer.create(
-                new InetSocketAddress(InetAddress.getLoopbackAddress(), port), 0);
+        http = HttpServer.create(address, 0);
         http.createContext("/metrics", exchange -> {
             byte[] body = registry.scrape().getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders()

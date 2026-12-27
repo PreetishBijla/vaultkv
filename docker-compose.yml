@@ -1,0 +1,34 @@
+# One leader, two followers and Prometheus. Ports are published to this machine only.
+services:
+  leader:
+    build: .
+    image: vaultkv
+    command: ["9090", "/data"]
+    ports: ["127.0.0.1:9090:9090", "127.0.0.1:10090:10090"]
+    volumes: ["leader-data:/data"]
+
+  follower1:
+    image: vaultkv
+    pull_policy: never # built by the leader service
+    command: ["9091", "/data", "leader:9090"]
+    ports: ["127.0.0.1:9091:9091", "127.0.0.1:10091:10091"]
+    volumes: ["follower1-data:/data"]
+    depends_on: [leader]
+
+  follower2:
+    image: vaultkv
+    pull_policy: never
+    command: ["9092", "/data", "leader:9090"]
+    ports: ["127.0.0.1:9092:9092", "127.0.0.1:10092:10092"]
+    volumes: ["follower2-data:/data"]
+    depends_on: [leader]
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    ports: ["127.0.0.1:9095:9090"]
+    volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+
+volumes:
+  leader-data:
+  follower1-data:
+  follower2-data:

@@ -78,6 +78,10 @@ public final class ReplicationService extends ReplicationGrpc.ReplicationImplBas
         }
     }
 
+    public int followerCount() {
+        return streams.size();
+    }
+
     /** Call before closing the engine. */
     @Override
     public void close() throws InterruptedException {

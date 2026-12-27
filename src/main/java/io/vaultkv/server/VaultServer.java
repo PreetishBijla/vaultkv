@@ -1,9 +1,11 @@
 package io.vaultkv.server;
 
 import io.grpc.Server;
+import io.grpc.ServerInterceptors;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.vaultkv.compaction.BackgroundCompactor;
 import io.vaultkv.engine.StorageEngine;
+import io.vaultkv.metrics.Metrics;
 import io.vaultkv.replication.ReplicationService;
 import io.vaultkv.replication.Replicator;
 import java.io.IOException;
@@ -35,11 +37,15 @@ public final class VaultServer {
         ReplicationService replication = new ReplicationService(engine);
         Replicator replicator = leader == null ? null : new Replicator(engine, leader);
 
+        // Each node serves http://localhost:(port + 1000)/metrics
+        Metrics metrics = new Metrics(engine, replication, port + 1000);
+
         // Loopback only: there is no authentication or TLS
         Server server = NettyServerBuilder
                 .forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), port))
                 .executor(requests)
-                .addService(new KeyValueService(engine, leader))
+                .addService(ServerInterceptors.intercept(
+                        new KeyValueService(engine, leader), metrics.requestTimer()))
                 .addService(replication)
                 .build()
                 .start();
@@ -55,11 +61,13 @@ public final class VaultServer {
                 server.shutdown().awaitTermination(5, TimeUnit.SECONDS);
                 compactor.close();
                 requests.close();
+                metrics.close();
                 engine.close();
             } catch (IOException | InterruptedException e) {
                 log.error("shutdown failed", e);
             }
         }));
+        log.info("metrics on http://localhost:{}/metrics", metrics.port());
         server.awaitTermination();
     }
 }

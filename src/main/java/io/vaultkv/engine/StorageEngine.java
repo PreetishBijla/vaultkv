@@ -283,6 +283,10 @@ public final class StorageEngine implements AutoCloseable {
         }
     }
 
+    public int keyCount() {
+        return keyDir.size();
+    }
+
     // ---- replication ----
 
     /** The LSN of the newest record, or 0 if nothing was ever written. */

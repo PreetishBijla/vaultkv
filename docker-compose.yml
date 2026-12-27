@@ -28,6 +28,15 @@ services:
     ports: ["127.0.0.1:9095:9090"]
     volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
 
+  # Runs only when asked: docker compose --profile load run --rm k6
+  k6:
+    image: grafana/k6:2.4.0
+    profiles: [load]
+    command: ["run", "/scripts/load.js"]
+    environment: ["TARGET=leader:9090"]
+    volumes: ["./load:/scripts:ro", "./src/main/proto:/proto:ro"]
+    depends_on: [leader]
+
 volumes:
   leader-data:
   follower1-data:

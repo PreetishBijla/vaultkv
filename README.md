@@ -95,6 +95,22 @@ Storage engine only (no gRPC), 100-byte values, 10,000 keys, JDK 25 on a Windows
 - The sync-off results varied widely between iterations (error margins close to the score), so treat them as rough.
 - The data set is small enough to sit in the OS page cache, so reads do not measure the disk.
 
+### Load test over gRPC
+
+k6 against the three-node Docker cluster, everything on one Windows laptop. 32 clients, 100-byte values, 1,000 keys, writes and reads run separately for 30 seconds each, all sent to the leader.
+
+| Operation | Requests per second | p50 | p95 | p99 |
+|---|---|---|---|---|
+| Write | 145 | 198 ms | 373 ms | 488 ms |
+| Read | 7,795 | 2.5 ms | 11 ms | 21 ms |
+
+No requests failed. Write latency is mostly time spent waiting in line, because each write is synced to disk while holding one lock. These are single-run figures, and each client waits for a reply before sending the next request.
+
+```powershell
+docker compose up --build -d
+docker compose --profile load run --rm k6
+```
+
 ## Design decisions
 
 The alternatives and costs behind each choice are in the [design notes](docs/DESIGN.md).

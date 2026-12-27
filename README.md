@@ -1,5 +1,7 @@
 # VaultKV
 
+[![CI](https://github.com/PreetishBijla/vaultkv/actions/workflows/ci.yml/badge.svg)](https://github.com/PreetishBijla/vaultkv/actions/workflows/ci.yml)
+
 A persistent, replicated key-value store written from scratch in Java, based on the Bitcask design: an append-only log on disk and a hash index in memory.
 
 It is a learning project, not a production database. See [Limitations](#limitations).

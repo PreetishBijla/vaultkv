@@ -10,7 +10,7 @@ It is a learning project, not a production database. See [Limitations](#limitati
 
 - `PUT`, `GET` and `DELETE` over gRPC
 - Segmented write-ahead log with a CRC32C checksum on every record
-- `fdatasync` before every write is confirmed by default in the server, with group commit
+- `fdatasync` before the server confirms any write, with group commit
 - Crash recovery that truncates a torn final write, and refuses to start on damage in the middle of the log
 - Background compaction that lets reads and writes continue while it copies data
 - Asynchronous leader-follower replication with catch-up and live tailing
@@ -138,6 +138,8 @@ The alternatives and costs behind each choice are in the [design notes](docs/DES
 - Every key must fit in memory, and there are no range queries
 - No `.hint` files, so startup reads every record
 - Each compaction rewrites all compacted data
+- A power cut during a group commit can stop startup until someone repairs the log, although those writes were never confirmed
+- No term or epoch number, so a leader that loses data and takes new writes can silently diverge from a follower
 
 ## License
 

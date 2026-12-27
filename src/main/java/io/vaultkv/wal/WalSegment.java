@@ -100,6 +100,20 @@ public final class WalSegment implements AutoCloseable {
         }
     }
 
+    /** Read-only replay of a sealed segment: any bad record is an error, nothing is truncated. */
+    public void scan(ObjLongConsumer<WalRecord> visitor) throws IOException {
+        ByteBuffer data = readFully(0, Math.toIntExact(channel.size()));
+        while (data.hasRemaining()) {
+            int offset = data.position();
+            visitor.accept(WalRecord.decode(data), offset);
+        }
+    }
+
+    /** Forces appended data to disk, even when syncEveryWrite is off. */
+    public void sync() throws IOException {
+        channel.force(false);
+    }
+
     private static boolean hasValidRecordAfter(ByteBuffer data, int badOffset, long lastLsn) {
         for (int i = badOffset + 1; i <= data.limit() - WalRecord.HEADER_SIZE; i++) {
             try {

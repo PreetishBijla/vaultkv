@@ -97,6 +97,8 @@ Storage engine only (no gRPC), 100-byte values, 10,000 keys, JDK 25 on a Windows
 
 ## Design decisions
 
+The alternatives and costs behind each choice are in the [design notes](docs/DESIGN.md).
+
 - **Compaction commits with one atomic rename.** After a crash, startup either ignores the unfinished file or removes the files it replaced.
 - **Concurrent writes beat compaction.** The index is repointed with compare-and-replace, so a newer value is never overwritten.
 - **A follower that is too far behind copies everything again.** Compaction may have dropped delete markers it never saw.

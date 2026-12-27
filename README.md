@@ -15,7 +15,9 @@ It is a learning project, not a production database. See [Limitations](#limitati
 - Background compaction that lets reads and writes continue while it copies data
 - Asynchronous leader-follower replication with catch-up and live tailing
 - Prometheus metrics, and a three-node Docker Compose cluster
-- JUnit tests, a process-kill crash test and JMH benchmarks
+- JUnit tests (including concurrent group commits and silently dead connections), process-kill crash tests, a Docker partition test and JMH benchmarks
+
+In a k6 load test on the three-node cluster (32 clients, one laptop), group commit raised writes from 145 to 1,064 requests per second. See [Load test over gRPC](#load-test-over-grpc).
 
 ## Architecture
 
@@ -75,7 +77,7 @@ Nodes listen on ports 9090 to 9092, and Prometheus is at http://localhost:9095.
 
 ```powershell
 .\gradlew.bat test       # unit and integration tests
-.\gradlew.bat chaosTest  # kills a writing process 20 times and checks recovery
+.\gradlew.bat chaosTest  # kills writing processes and checks recovery
 .\gradlew.bat jmh        # benchmarks
 ```
 
@@ -85,7 +87,7 @@ To test a network partition against the Docker cluster:
 powershell -ExecutionPolicy Bypass -File scripts\partition-test.ps1
 ```
 
-The crash test checks that every acknowledged write survives a process kill. It does **not** simulate power loss, because the operating system keeps written data after a process dies.
+The crash tests check that every acknowledged write survives a process kill, with one writer and with 16. They do **not** simulate power loss, because the operating system keeps written data after a process dies.
 
 ## Benchmarks
 

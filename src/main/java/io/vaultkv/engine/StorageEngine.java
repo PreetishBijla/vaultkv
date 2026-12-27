@@ -27,7 +27,20 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Stream;
 
+/**
+ * The storage engine: an append-only log of segment files plus an in-memory index.
+ *
+ * <p>Three locks, always taken in this order:
+ * <ol>
+ *   <li>compactionLock: one compaction or reset at a time
+ *   <li>lifecycle: shared while files are in use, exclusive to close or remove them
+ *   <li>writeLock: one committer at a time, so index order matches log order
+ * </ol>
+ * Reads never wait for a disk sync. The sections below follow the path of a request.
+ */
 public final class StorageEngine implements AutoCloseable {
+
+    // ==== State ====
 
     // Bounds the memory and delay of one group commit
     private static final int MAX_BATCH_BYTES = 4 * 1024 * 1024;
@@ -38,7 +51,7 @@ public final class StorageEngine implements AutoCloseable {
     private final KeyDir keyDir = new KeyDir();
     private final Map<Integer, WalSegment> segments = new ConcurrentHashMap<>();
 
-    // Shared by get/put/delete; exclusive for close (and later, removing compacted segments)
+    // Shared while files are in use; exclusive to close, reset or remove compacted segments
     private final ReentrantReadWriteLock lifecycle = new ReentrantReadWriteLock();
     // One writer at a time, so index order always matches log order
     private final ReentrantLock writeLock = new ReentrantLock();
@@ -56,6 +69,8 @@ public final class StorageEngine implements AutoCloseable {
     // Compaction may have dropped delete markers up to this LSN
     private volatile long compactedLsn;
     private boolean closed;  // guarded by lifecycle
+
+    // ==== Open and crash recovery ====
 
     private StorageEngine(Path dir, long maxSegmentBytes, boolean syncEveryWrite) {
         this.dir = dir;
@@ -135,6 +150,173 @@ public final class StorageEngine implements AutoCloseable {
                 .sorted()
                 .toList();
     }
+
+    // ==== Public API: get, put, delete ====
+
+    public Optional<byte[]> get(byte[] key) throws IOException {
+        lifecycle.readLock().lock();
+        try {
+            checkOpen();
+            KeyDir.Location at = keyDir.get(key);
+            if (at == null) {
+                return Optional.empty();
+            }
+            // Read the whole record in one positional read so the CRC is verified
+            long start = at.valueOffset() - key.length - WalRecord.HEADER_SIZE;
+            int length = WalRecord.HEADER_SIZE + key.length + at.valueSize();
+            return Optional.of(segments.get(at.fileId()).read(start, length).value());
+        } finally {
+            lifecycle.readLock().unlock();
+        }
+    }
+
+    public void put(byte[] key, byte[] value) throws IOException {
+        lifecycle.readLock().lock();
+        try {
+            checkOpen();
+            write(Op.PUT, key, value);
+        } finally {
+            lifecycle.readLock().unlock();
+        }
+    }
+
+    /** Returns false, and writes nothing, if the key does not exist. */
+    public boolean delete(byte[] key) throws IOException {
+        lifecycle.readLock().lock();
+        try {
+            checkOpen();
+            return write(Op.DELETE, key, new byte[0]);
+        } finally {
+            lifecycle.readLock().unlock();
+        }
+    }
+
+    public int keyCount() {
+        return keyDir.size();
+    }
+
+    // ==== Group commit: queue, one sync, then publish to the index ====
+
+    /** A write waiting to be committed. The result fields are guarded by writeLock. */
+    private static final class Pending {
+        final Op op;
+        final byte[] key;
+        final byte[] value;
+        boolean done;
+        boolean committed;
+        boolean changed; // false for a delete of a missing key
+        Exception failure;
+
+        Pending(Op op, byte[] key, byte[] value) {
+            this.op = op;
+            this.key = key;
+            this.value = value;
+        }
+    }
+
+    /**
+     * Group commit. Each writer queues its write and waits for the lock. Whoever gets it
+     * commits everything queued so far with one sync, so the writers behind it find their
+     * work already done. A lone writer is a batch of one and never waits for company.
+     */
+    private boolean write(Op op, byte[] key, byte[] value) throws IOException {
+        new WalRecord(0, 0, op, key, value); // reject bad sizes before they can join a batch
+        Pending mine = new Pending(op, key, value);
+        pending.add(mine);
+        writeLock.lock();
+        try {
+            while (!mine.done) {
+                commitBatch();
+            }
+        } finally {
+            writeLock.unlock();
+        }
+        if (!mine.committed) {
+            throw new IOException("write failed", mine.failure);
+        }
+        return mine.changed;
+    }
+
+    private void commitBatch() {
+        List<Pending> batch = new ArrayList<>();
+        int bytes = 0;
+        while (bytes < MAX_BATCH_BYTES && !pending.isEmpty()) {
+            Pending p = pending.poll();
+            batch.add(p);
+            bytes += WalRecord.HEADER_SIZE + p.key.length + p.value.length;
+        }
+        try {
+            List<WalRecord> records = new ArrayList<>(batch.size());
+            // Whether a key exists once the earlier writes in this batch are applied
+            Map<ByteBuffer, Boolean> staged = new HashMap<>();
+            long lsn = nextLsn;
+            long now = System.currentTimeMillis();
+            for (Pending p : batch) {
+                ByteBuffer key = ByteBuffer.wrap(p.key);
+                if (p.op == Op.DELETE) {
+                    Boolean exists = staged.get(key);
+                    if (!(exists != null ? exists : keyDir.get(p.key) != null)) {
+                        continue;
+                    }
+                }
+                records.add(new WalRecord(lsn++, now, p.op, p.key, p.value));
+                staged.put(key, p.op == Op.PUT);
+                p.changed = true;
+            }
+            appendAll(records);
+            batch.forEach(p -> p.committed = true);
+        } catch (IOException | RuntimeException e) {
+            batch.forEach(p -> p.failure = e);
+        } finally {
+            batch.forEach(p -> p.done = true);
+        }
+    }
+
+    /** Appends with one sync per segment touched. Call with writeLock held. */
+    private void appendAll(List<WalRecord> records) throws IOException {
+        int from = 0;
+        while (from < records.size()) {
+            if (activeSize > 0
+                    && activeSize + records.get(from).sizeInBytes() > maxSegmentBytes) {
+                rotate();
+            }
+            long end = activeSize + records.get(from).sizeInBytes();
+            int to = from + 1;
+            while (to < records.size()
+                    && end + records.get(to).sizeInBytes() <= maxSegmentBytes) {
+                end += records.get(to++).sizeInBytes();
+            }
+            List<WalRecord> chunk = records.subList(from, to);
+            long offset = segments.get(activeId).appendAll(chunk);
+            for (WalRecord record : chunk) {
+                apply(activeId, offset, record); // visible to readers only after the sync
+                offset += record.sizeInBytes();
+            }
+            activeSize = offset;
+            appended.signalAll();
+            from = to;
+        }
+    }
+
+    private void apply(int fileId, long offset, WalRecord r) {
+        if (r.op() == Op.PUT) {
+            long valueOffset = offset + WalRecord.HEADER_SIZE + r.key().length;
+            keyDir.put(r.key(),
+                    new KeyDir.Location(fileId, valueOffset, r.value().length, r.timestamp()));
+        } else {
+            keyDir.remove(r.key());
+        }
+        nextLsn = Math.max(nextLsn, r.lsn() + 1);
+    }
+
+    private void rotate() throws IOException {
+        segments.get(activeId).sync(); // a sealed segment must be complete on disk
+        openSegment(activeId + 1);
+        activeId++;
+        activeSize = 0;
+    }
+
+    // ==== Compaction: copy live records, rename, then swap the index ====
 
     /**
      * Rewrites the old base and all sealed segments into a new base holding only live data.
@@ -257,32 +439,7 @@ public final class StorageEngine implements AutoCloseable {
         }
     }
 
-    public void put(byte[] key, byte[] value) throws IOException {
-        lifecycle.readLock().lock();
-        try {
-            checkOpen();
-            write(Op.PUT, key, value);
-        } finally {
-            lifecycle.readLock().unlock();
-        }
-    }
-
-    /** Returns false, and writes nothing, if the key does not exist. */
-    public boolean delete(byte[] key) throws IOException {
-        lifecycle.readLock().lock();
-        try {
-            checkOpen();
-            return write(Op.DELETE, key, new byte[0]);
-        } finally {
-            lifecycle.readLock().unlock();
-        }
-    }
-
-    public int keyCount() {
-        return keyDir.size();
-    }
-
-    // ---- replication ----
+    // ==== Replication: what the leader reads and the follower applies ====
 
     /** The LSN of the newest record, or 0 if nothing was ever written. */
     public long lastLsn() {
@@ -438,141 +595,7 @@ public final class StorageEngine implements AutoCloseable {
         }
     }
 
-    public Optional<byte[]> get(byte[] key) throws IOException {
-        lifecycle.readLock().lock();
-        try {
-            checkOpen();
-            KeyDir.Location at = keyDir.get(key);
-            if (at == null) {
-                return Optional.empty();
-            }
-            // Read the whole record in one positional read so the CRC is verified
-            long start = at.valueOffset() - key.length - WalRecord.HEADER_SIZE;
-            int length = WalRecord.HEADER_SIZE + key.length + at.valueSize();
-            return Optional.of(segments.get(at.fileId()).read(start, length).value());
-        } finally {
-            lifecycle.readLock().unlock();
-        }
-    }
-
-    /** A write waiting to be committed. The result fields are guarded by writeLock. */
-    private static final class Pending {
-        final Op op;
-        final byte[] key;
-        final byte[] value;
-        boolean done;
-        boolean committed;
-        boolean changed; // false for a delete of a missing key
-        Exception failure;
-
-        Pending(Op op, byte[] key, byte[] value) {
-            this.op = op;
-            this.key = key;
-            this.value = value;
-        }
-    }
-
-    /**
-     * Group commit. Each writer queues its write and waits for the lock. Whoever gets it
-     * commits everything queued so far with one sync, so the writers behind it find their
-     * work already done. A lone writer is a batch of one and never waits for company.
-     */
-    private boolean write(Op op, byte[] key, byte[] value) throws IOException {
-        new WalRecord(0, 0, op, key, value); // reject bad sizes before they can join a batch
-        Pending mine = new Pending(op, key, value);
-        pending.add(mine);
-        writeLock.lock();
-        try {
-            while (!mine.done) {
-                commitBatch();
-            }
-        } finally {
-            writeLock.unlock();
-        }
-        if (!mine.committed) {
-            throw new IOException("write failed", mine.failure);
-        }
-        return mine.changed;
-    }
-
-    private void commitBatch() {
-        List<Pending> batch = new ArrayList<>();
-        int bytes = 0;
-        while (bytes < MAX_BATCH_BYTES && !pending.isEmpty()) {
-            Pending p = pending.poll();
-            batch.add(p);
-            bytes += WalRecord.HEADER_SIZE + p.key.length + p.value.length;
-        }
-        try {
-            List<WalRecord> records = new ArrayList<>(batch.size());
-            // Whether a key exists once the earlier writes in this batch are applied
-            Map<ByteBuffer, Boolean> staged = new HashMap<>();
-            long lsn = nextLsn;
-            long now = System.currentTimeMillis();
-            for (Pending p : batch) {
-                ByteBuffer key = ByteBuffer.wrap(p.key);
-                if (p.op == Op.DELETE) {
-                    Boolean exists = staged.get(key);
-                    if (!(exists != null ? exists : keyDir.get(p.key) != null)) {
-                        continue;
-                    }
-                }
-                records.add(new WalRecord(lsn++, now, p.op, p.key, p.value));
-                staged.put(key, p.op == Op.PUT);
-                p.changed = true;
-            }
-            appendAll(records);
-            batch.forEach(p -> p.committed = true);
-        } catch (IOException | RuntimeException e) {
-            batch.forEach(p -> p.failure = e);
-        } finally {
-            batch.forEach(p -> p.done = true);
-        }
-    }
-
-    /** Appends with one sync per segment touched. Call with writeLock held. */
-    private void appendAll(List<WalRecord> records) throws IOException {
-        int from = 0;
-        while (from < records.size()) {
-            if (activeSize > 0
-                    && activeSize + records.get(from).sizeInBytes() > maxSegmentBytes) {
-                rotate();
-            }
-            long end = activeSize + records.get(from).sizeInBytes();
-            int to = from + 1;
-            while (to < records.size()
-                    && end + records.get(to).sizeInBytes() <= maxSegmentBytes) {
-                end += records.get(to++).sizeInBytes();
-            }
-            List<WalRecord> chunk = records.subList(from, to);
-            long offset = segments.get(activeId).appendAll(chunk);
-            for (WalRecord record : chunk) {
-                apply(activeId, offset, record); // visible to readers only after the sync
-                offset += record.sizeInBytes();
-            }
-            activeSize = offset;
-            appended.signalAll();
-            from = to;
-        }
-    }
-
-    private void apply(int fileId, long offset, WalRecord r) {
-        if (r.op() == Op.PUT) {
-            long valueOffset = offset + WalRecord.HEADER_SIZE + r.key().length;
-            keyDir.put(r.key(),
-                    new KeyDir.Location(fileId, valueOffset, r.value().length, r.timestamp()));
-        } else {
-            keyDir.remove(r.key());
-        }
-        nextLsn = Math.max(nextLsn, r.lsn() + 1);
-    }
-
-    private void rotate() throws IOException {
-        segments.get(activeId).sync(); // a sealed segment must be complete on disk
-        openSegment(activeId + 1);
-        activeId++;
-        activeSize = 0;
-    }
+    // ==== Files and lifecycle ====
 
     private WalSegment openSegment(int id) throws IOException {
         boolean isNew = Files.notExists(path(id));

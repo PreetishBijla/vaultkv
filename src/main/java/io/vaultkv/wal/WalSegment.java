@@ -1,0 +1,130 @@
+package io.vaultkv.wal;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.ObjLongConsumer;
+
+/**
+ * One .wal file. Appends are serialized; reads are positional and need no lock.
+ * Call recover() once after opening an existing file, before any append.
+ */
+public final class WalSegment implements AutoCloseable {
+
+    private final Path path;
+    private final FileChannel channel;
+    private final boolean syncEveryWrite;
+    private final ReentrantLock appendLock = new ReentrantLock();
+
+    private long size;      // guarded by appendLock
+    private boolean failed; // guarded by appendLock
+
+    private WalSegment(Path path, FileChannel channel, boolean syncEveryWrite) throws IOException {
+        this.path = path;
+        this.channel = channel;
+        this.syncEveryWrite = syncEveryWrite;
+        this.size = channel.size();
+    }
+
+    public static WalSegment open(Path path, boolean syncEveryWrite) throws IOException {
+        FileChannel channel = FileChannel.open(path,
+                StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
+        return new WalSegment(path, channel, syncEveryWrite);
+    }
+
+    /** Appends a record and returns the offset where it starts. */
+    public long append(WalRecord record) throws IOException {
+        ByteBuffer buf = record.encode();
+        appendLock.lock();
+        try {
+            if (failed) {
+                throw new IOException("segment unusable after an earlier I/O error: " + path);
+            }
+            long offset = size;
+            try {
+                long position = offset;
+                while (buf.hasRemaining()) { // one write() may be partial
+                    position += channel.write(buf, position);
+                }
+                if (syncEveryWrite) {
+                    channel.force(false); // fdatasync
+                }
+                size = position;
+            } catch (IOException e) {
+                failed = true; // after a failed write or sync, disk state is unknown
+                throw e;
+            }
+            return offset;
+        } finally {
+            appendLock.unlock();
+        }
+    }
+
+    public WalRecord read(long offset, int length) throws IOException {
+        return WalRecord.decode(readFully(offset, length));
+    }
+
+    /**
+     * Passes every valid record and its offset to the visitor. A torn tail is truncated.
+     * Damage followed by newer valid records is not a torn write, so we refuse to discard it.
+     * Use only on the newest segment: sealed segments must never be truncated.
+     */
+    public void recover(ObjLongConsumer<WalRecord> visitor) throws IOException {
+        appendLock.lock();
+        try {
+            ByteBuffer data = readFully(0, Math.toIntExact(channel.size()));
+            long lastLsn = Long.MIN_VALUE;
+            while (data.hasRemaining()) {
+                int offset = data.position();
+                WalRecord record;
+                try {
+                    record = WalRecord.decode(data);
+                } catch (CorruptRecordException e) {
+                    if (hasValidRecordAfter(data, offset, lastLsn)) {
+                        throw new CorruptRecordException(
+                                path + " is damaged at offset " + offset + ": " + e.getMessage());
+                    }
+                    channel.truncate(offset);
+                    channel.force(true); // make the new length durable
+                    break;
+                }
+                lastLsn = record.lsn();
+                visitor.accept(record, offset);
+            }
+            size = channel.size();
+        } finally {
+            appendLock.unlock();
+        }
+    }
+
+    private static boolean hasValidRecordAfter(ByteBuffer data, int badOffset, long lastLsn) {
+        for (int i = badOffset + 1; i <= data.limit() - WalRecord.HEADER_SIZE; i++) {
+            try {
+                if (WalRecord.decode(data.duplicate().position(i)).lsn() > lastLsn) {
+                    return true;
+                }
+            } catch (CorruptRecordException ignored) {
+                // not a record boundary
+            }
+        }
+        return false;
+    }
+
+    private ByteBuffer readFully(long offset, int length) throws IOException {
+        ByteBuffer buf = ByteBuffer.allocate(length);
+        while (buf.hasRemaining()) {
+            if (channel.read(buf, offset + buf.position()) < 0) {
+                throw new CorruptRecordException("unexpected end of file in " + path);
+            }
+        }
+        return buf.flip();
+    }
+
+    @Override
+    public void close() throws IOException {
+        channel.close();
+    }
+}

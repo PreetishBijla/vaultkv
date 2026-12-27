@@ -31,3 +31,16 @@ message DeleteRequest {
 message DeleteResponse {
   bool deleted = 1;
 }
+
+// Followers call this on the leader. The stream never ends on its own.
+service Replication {
+  rpc Replicate(ReplicateRequest) returns (stream ReplicationEntry);
+}
+
+message ReplicateRequest {
+  int64 after_lsn = 1; // the newest LSN the follower already has
+}
+message ReplicationEntry {
+  bool reset = 1;   // discard all local data before applying this record
+  bytes record = 2; // same bytes as on disk, so the CRC is checked end to end
+}

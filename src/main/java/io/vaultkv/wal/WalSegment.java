@@ -19,7 +19,7 @@ public final class WalSegment implements AutoCloseable {
     private final boolean syncEveryWrite;
     private final ReentrantLock appendLock = new ReentrantLock();
 
-    private long size;      // guarded by appendLock
+    private volatile long size; // written under appendLock
     private boolean failed; // guarded by appendLock
 
     private WalSegment(Path path, FileChannel channel, boolean syncEveryWrite) throws IOException {
@@ -65,6 +65,24 @@ public final class WalSegment implements AutoCloseable {
 
     public WalRecord read(long offset, int length) throws IOException {
         return WalRecord.decode(readFully(offset, length));
+    }
+
+    /**
+     * The record starting at offset, or null if nothing has been committed there yet.
+     * Safe to call while another thread appends.
+     */
+    public WalRecord readAt(long offset) throws IOException {
+        if (offset >= size) {
+            return null;
+        }
+        ByteBuffer header = readFully(offset, WalRecord.HEADER_SIZE);
+        int keySize = header.getInt(21);
+        int valueSize = header.getInt(25);
+        if (keySize < 0 || keySize > WalRecord.MAX_KEY_SIZE
+                || valueSize < 0 || valueSize > WalRecord.MAX_VALUE_SIZE) {
+            throw new CorruptRecordException("bad sizes at offset " + offset + " in " + path);
+        }
+        return read(offset, WalRecord.HEADER_SIZE + keySize + valueSize);
     }
 
     /**

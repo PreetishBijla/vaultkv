@@ -21,12 +21,32 @@ public final class KeyValueService extends KeyValueGrpc.KeyValueImplBase {
 
     private final StorageEngine engine;
 
+    private final String leader; // null if this node is the leader
+
     public KeyValueService(StorageEngine engine) {
+        this(engine, null);
+    }
+
+    public KeyValueService(StorageEngine engine, String leader) {
         this.engine = engine;
+        this.leader = leader;
+    }
+
+    private boolean rejectOnFollower(StreamObserver<?> out) {
+        if (leader == null) {
+            return false;
+        }
+        out.onError(Status.FAILED_PRECONDITION
+                .withDescription("this node is a follower; write to " + leader)
+                .asRuntimeException());
+        return true;
     }
 
     @Override
     public void put(PutRequest request, StreamObserver<PutResponse> out) {
+        if (rejectOnFollower(out)) {
+            return;
+        }
         handle(out, () -> {
             engine.put(request.getKey().toByteArray(), request.getValue().toByteArray());
             return PutResponse.getDefaultInstance();
@@ -45,6 +65,9 @@ public final class KeyValueService extends KeyValueGrpc.KeyValueImplBase {
 
     @Override
     public void delete(DeleteRequest request, StreamObserver<DeleteResponse> out) {
+        if (rejectOnFollower(out)) {
+            return;
+        }
         handle(out, () -> DeleteResponse.newBuilder()
                 .setDeleted(engine.delete(request.getKey().toByteArray()))
                 .build());

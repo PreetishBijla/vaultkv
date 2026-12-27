@@ -11,11 +11,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Stream;
@@ -34,12 +37,15 @@ public final class StorageEngine implements AutoCloseable {
     private final ReentrantLock writeLock = new ReentrantLock();
 
     private final ReentrantLock compactionLock = new ReentrantLock();
+    private final Condition appended = writeLock.newCondition(); // wakes followers' streams
 
     // File ids: n > 0 is n.wal; -n is n.base, the compacted form of everything up to n
-    private int baseId;      // 0 or negative, guarded by compactionLock
+    private volatile int baseId; // 0 or negative, written under compactionLock
     private int activeId;    // guarded by writeLock
     private long activeSize; // guarded by writeLock
-    private long nextLsn = 1; // guarded by writeLock
+    private volatile long nextLsn = 1; // written under writeLock
+    // Compaction may have dropped delete markers up to this LSN
+    private volatile long compactedLsn;
     private boolean closed;  // guarded by lifecycle
 
     private StorageEngine(Path dir, long maxSegmentBytes, boolean syncEveryWrite) {
@@ -90,7 +96,10 @@ public final class StorageEngine implements AutoCloseable {
 
         if (covered > 0) {
             baseId = -covered;
-            openSegment(baseId).scan((r, offset) -> apply(baseId, offset, r));
+            openSegment(baseId).scan((r, offset) -> {
+                apply(baseId, offset, r);
+                compactedLsn = r.lsn();
+            });
         }
         for (int i = 0; i < wals.size(); i++) { // oldest first, so later records win
             int id = wals.get(i);
@@ -204,6 +213,9 @@ public final class StorageEngine implements AutoCloseable {
         Files.move(tmp, path(newId), StandardCopyOption.ATOMIC_MOVE); // the commit point
         syncDirectory();
         openSegment(newId);
+        if (last[0] != null) {
+            compactedLsn = last[0].lsn(); // set before baseId: readers check it after
+        }
         for (Move m : moves) {
             keyDir.replace(m.key(), m.from(), m.to()); // fails harmlessly if overwritten
         }
@@ -271,6 +283,160 @@ public final class StorageEngine implements AutoCloseable {
         }
     }
 
+    // ---- replication ----
+
+    /** The LSN of the newest record, or 0 if nothing was ever written. */
+    public long lastLsn() {
+        return nextLsn - 1;
+    }
+
+    /** Stores a record from the leader, keeping its LSN. Already-applied LSNs are ignored. */
+    public void applyReplicated(WalRecord record) throws IOException {
+        lifecycle.readLock().lock();
+        try {
+            checkOpen();
+            writeLock.lock();
+            try {
+                if (record.lsn() >= nextLsn) {
+                    append(record);
+                }
+            } finally {
+                writeLock.unlock();
+            }
+        } finally {
+            lifecycle.readLock().unlock();
+        }
+    }
+
+    /** Waits until there is a record newer than lsn, or the timeout passes. */
+    public void awaitAfter(long lsn, Duration timeout) throws InterruptedException {
+        writeLock.lock();
+        try {
+            long nanos = timeout.toNanos();
+            while (nextLsn - 1 <= lsn && nanos > 0) {
+                nanos = appended.awaitNanos(nanos);
+            }
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+    public LogReader readerAfter(long lsn) {
+        return new LogReader(lsn);
+    }
+
+    /** reset means: discard everything you have before applying this record. */
+    public record Entry(boolean reset, WalRecord record) {}
+
+    /** Walks the log in LSN order, remembering its position. Use from one thread. */
+    public final class LogReader {
+        private long after;
+        private int fileId; // 0 = not positioned yet
+        private long offset;
+        private boolean reset;
+
+        private LogReader(long after) {
+            this.after = after;
+        }
+
+        /** The next record, or null if the reader has caught up. */
+        public Entry next() throws IOException {
+            lifecycle.readLock().lock();
+            try {
+                checkOpen();
+                while (true) {
+                    WalSegment segment = fileId == 0 ? null : segments.get(fileId);
+                    if (segment == null) {
+                        seek(); // first call, or compaction removed our file
+                        continue;
+                    }
+                    int active;
+                    writeLock.lock(); // read before the segment, so a rotation can't hide records
+                    try {
+                        active = activeId;
+                    } finally {
+                        writeLock.unlock();
+                    }
+                    WalRecord record = segment.readAt(offset);
+                    if (record == null) {
+                        if (fileId == active) {
+                            return null;
+                        }
+                        fileId = fileId < 0 ? -fileId + 1 : fileId + 1;
+                        offset = 0;
+                        continue;
+                    }
+                    offset += record.sizeInBytes();
+                    if (record.lsn() <= after) {
+                        continue;
+                    }
+                    after = record.lsn();
+                    Entry entry = new Entry(reset, record);
+                    reset = false;
+                    return entry;
+                }
+            } finally {
+                lifecycle.readLock().unlock();
+            }
+        }
+
+        private void seek() {
+            int base = baseId;
+            long compacted = compactedLsn;
+            if (after > 0 && after < compacted) {
+                reset = true; // deletes we never saw may be gone: start over
+                after = 0;
+            }
+            if (base != 0 && after < compacted) {
+                fileId = base;
+            } else {
+                fileId = 1 - base; // the first segment the base does not cover
+            }
+            offset = 0;
+        }
+    }
+
+    /**
+     * Deletes all data, so a follower can copy the leader from the start. Newest files go
+     * first: after a crash partway, what is left is still an unbroken prefix of history.
+     */
+    public void reset() throws IOException {
+        compactionLock.lock();
+        try {
+            lifecycle.writeLock().lock();
+            try {
+                checkOpen();
+                for (WalSegment segment : segments.values()) {
+                    segment.close();
+                }
+                List<Integer> newestFirst = segments.keySet().stream()
+                        .sorted((a, b) -> Integer.compare(Math.abs(b), Math.abs(a)))
+                        .toList();
+                segments.clear();
+                for (int id : newestFirst) {
+                    Files.delete(path(id));
+                    syncDirectory();
+                }
+                keyDir.clear();
+                writeLock.lock();
+                try {
+                    baseId = 0;
+                    compactedLsn = 0;
+                    nextLsn = 1;
+                    activeId = 1;
+                    activeSize = 0;
+                    openSegment(activeId);
+                } finally {
+                    writeLock.unlock();
+                }
+            } finally {
+                lifecycle.writeLock().unlock();
+            }
+        } finally {
+            compactionLock.unlock();
+        }
+    }
+
     public Optional<byte[]> get(byte[] key) throws IOException {
         lifecycle.readLock().lock();
         try {
@@ -289,14 +455,17 @@ public final class StorageEngine implements AutoCloseable {
     }
 
     private void write(Op op, byte[] key, byte[] value) throws IOException {
-        WalRecord record =
-                new WalRecord(nextLsn, System.currentTimeMillis(), op, key, value);
+        append(new WalRecord(nextLsn, System.currentTimeMillis(), op, key, value));
+    }
+
+    private void append(WalRecord record) throws IOException {
         if (activeSize > 0 && activeSize + record.sizeInBytes() > maxSegmentBytes) {
             rotate();
         }
         long offset = segments.get(activeId).append(record);
         activeSize = offset + record.sizeInBytes();
         apply(activeId, offset, record); // visible to readers only after the append succeeds
+        appended.signalAll();
     }
 
     private void apply(int fileId, long offset, WalRecord r) {

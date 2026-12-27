@@ -28,6 +28,10 @@ public final class KeyDir {
         map.remove(ByteBuffer.wrap(key));
     }
 
+    public void clear() {
+        map.clear();
+    }
+
     public int size() {
         return map.size();
     }

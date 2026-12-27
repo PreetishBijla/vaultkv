@@ -10,7 +10,7 @@ It is a learning project, not a production database. See [Limitations](#limitati
 
 - `PUT`, `GET` and `DELETE` over gRPC
 - Segmented write-ahead log with a CRC32C checksum on every record
-- `fdatasync` on every write by default in the server
+- `fdatasync` before every write is confirmed by default in the server, with group commit
 - Crash recovery that truncates a torn final write, and refuses to start on damage in the middle of the log
 - Background compaction that lets reads and writes continue while it copies data
 - Asynchronous leader-follower replication with catch-up and live tailing
@@ -32,7 +32,7 @@ flowchart LR
     L -- log stream --> F2[Follower 2]
 ```
 
-**Write:** a single writer at a time appends the record to the active segment, syncs it, then updates the index. This keeps index order equal to log order.
+**Write:** one thread at a time appends every queued record to the active segment, syncs once, then updates the index. This keeps index order equal to log order.
 
 **Read:** the index gives the file and position, and one positional read fetches the record and verifies its checksum.
 
@@ -91,7 +91,7 @@ Storage engine only (no gRPC), 100-byte values, 10,000 keys, JDK 25 on a Windows
 | Write, sync on | 330 | 310 |
 | Write, sync off | 231,000 | 179,000 |
 
-- Syncing is the main cost of a durable write. Writers hold one lock during the sync, so adding threads does not help.
+- These engine figures were measured before group commit, when each write had its own sync.
 - The sync-off results varied widely between iterations (error margins close to the score), so treat them as rough.
 - The data set is small enough to sit in the OS page cache, so reads do not measure the disk.
 
@@ -101,10 +101,11 @@ k6 against the three-node Docker cluster, everything on one Windows laptop. 32 c
 
 | Operation | Requests per second | p50 | p95 | p99 |
 |---|---|---|---|---|
-| Write | 145 | 198 ms | 373 ms | 488 ms |
-| Read | 7,795 | 2.5 ms | 11 ms | 21 ms |
+| Write, before group commit | 145 | 198 ms | 373 ms | 488 ms |
+| Write, with group commit | 1,064 | 25 ms | 62 ms | 94 ms |
+| Read | 11,201 | 1.7 ms | 7.6 ms | 14 ms |
 
-No requests failed. Write latency is mostly time spent waiting in line, because each write is synced to disk while holding one lock. These are single-run figures, and each client waits for a reply before sending the next request.
+No requests failed. Group commit raised write throughput about 7 times and cut p99 write latency about 5 times, because writes that arrive during a disk sync now share the next one. These are single-run figures, and each client waits for a reply before sending the next request.
 
 ```powershell
 docker compose up --build -d
@@ -127,7 +128,7 @@ The alternatives and costs behind each choice are in the [design notes](docs/DES
 - Followers can return stale data, or incomplete data during a full re-copy
 - No authentication or TLS
 - Every key must fit in memory, and there are no range queries
-- No group commit and no `.hint` files, so durable writes are slow and startup reads every record
+- No `.hint` files, so startup reads every record
 - Each compaction rewrites all compacted data
 
 ## License

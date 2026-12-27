@@ -22,15 +22,15 @@ Short records of the main choices: what was chosen, what else was possible, and 
 
 **Cost.** The format has no version field, so changing it needs a migration. CRC32C detects accidents, not tampering.
 
-## 3. Durability: sync every write
+## 3. Durability: sync before replying, with group commit
 
-**Decision.** The server calls `fdatasync` before it updates the index or replies.
+**Decision.** The server calls `fdatasync` before it updates the index or replies. Writes that arrive while a sync is running wait in a queue and share the next one. A lone writer does not wait for others. Followers batch the records they have received in the same way.
 
-**Alternatives.** Sync on a timer, leave it to the operating system, or group commit (one sync for many waiting writes).
+**Alternatives.** One sync per write, sync on a timer, or leave it to the operating system.
 
-**Why.** A confirmed write is on disk, within what the OS and hardware guarantee. It is the simplest rule to reason about.
+**Why.** A confirmed write is still on disk, within what the OS and hardware guarantee, and concurrent writers split the cost of a sync.
 
-**Cost.** About 330 durable writes per second in the engine benchmark, against about 231,000 without syncing. Group commit is the planned improvement.
+**Cost.** A single client gains nothing. A write may wait for the sync already in progress before its own begins. An I/O error fails every write in the batch.
 
 ## 4. Recovery: truncate a torn tail, refuse other damage
 
@@ -40,17 +40,17 @@ Short records of the main choices: what was chosen, what else was possible, and 
 
 **Why.** A crash during an append leaves a partial record at the end. Damage before good data means something else went wrong, and discarding it silently would lose confirmed writes.
 
-**Cost.** An operator has to intervene. Recovering the newest segment also loads it into memory (segments are capped at 64 MiB).
+**Cost.** An operator has to intervene. A power cut during a batch could leave a later record on disk without an earlier one. Startup then refuses, although none of those writes was confirmed; batch commit markers would fix this. Recovering the newest segment also loads it into memory (segments are capped at 64 MiB).
 
-## 5. Concurrency: one writer, many readers
+## 5. Concurrency: one committer, many readers
 
-**Decision.** One lock covers both the append and the index update. Reads never take it. A separate read-write lock stops files from being closed while in use.
+**Decision.** One lock covers the append, the sync and the index update. Whichever writer holds it commits the whole queue. Reads never take it. A separate read-write lock stops files from being closed while in use.
 
-**Alternatives.** Reserve log positions and write in parallel, or a single writer thread with a queue.
+**Alternatives.** Reserve log positions and write in parallel, or a dedicated writer thread.
 
-**Why.** Index order always equals log order, which replay and replication depend on.
+**Why.** Index order always equals log order, which replay and replication depend on, and no extra thread has to be managed.
 
-**Cost.** Writers queue behind each other's disk syncs.
+**Cost.** Appends are not parallel, so one disk sync at a time limits throughput.
 
 ## 6. Compaction: rewrite, then one atomic rename
 

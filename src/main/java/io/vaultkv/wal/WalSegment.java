@@ -5,6 +5,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.List;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.ObjLongConsumer;
 
@@ -37,7 +38,20 @@ public final class WalSegment implements AutoCloseable {
 
     /** Appends a record and returns the offset where it starts. */
     public long append(WalRecord record) throws IOException {
-        ByteBuffer buf = record.encode();
+        return appendAll(List.of(record));
+    }
+
+    /**
+     * Appends the records back to back with a single sync, and returns the offset of the
+     * first. None of them is visible to readAt until all of them are written and synced.
+     */
+    public long appendAll(List<WalRecord> records) throws IOException {
+        ByteBuffer buf = ByteBuffer.allocate(
+                records.stream().mapToInt(WalRecord::sizeInBytes).sum());
+        for (WalRecord record : records) {
+            buf.put(record.encode());
+        }
+        buf.flip();
         appendLock.lock();
         try {
             if (failed) {

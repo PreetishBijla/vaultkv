@@ -1,5 +1,6 @@
 plugins {
     `java-library`
+    application
     id("com.google.protobuf") version "0.10.1"
     id("me.champeau.jmh") version "0.7.3"
 }
@@ -70,4 +71,16 @@ jmh {
     fork = 1
     warmupIterations = 3
     iterations = 5
+}
+
+application {
+    mainClass = "io.vaultkv.server.VaultServer"
+}
+
+// ./gradlew client --args="put name value"
+tasks.register<JavaExec>("client") {
+    group = "application"
+    description = "Sends one command to a running VaultKV server."
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass = "io.vaultkv.client.VaultCli"
 }
